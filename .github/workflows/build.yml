@@ -1,44 +1,108 @@
-name: portable-release-actions-workflow
+name: Build QEMU Portable
+
 on:
   push:
-    # Sequence of patterns matched against refs/tags
     tags:
-      - '*' # Push events to matching v*, i.e. v1.0, v20.15.10
+      - '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Installer date (YYYYMMDD)
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
 
 permissions:
-    contents: write    
-    
+  contents: write
+
+concurrency:
+  group: qemu-portable-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
+  ZIP_NAME: qemu-w64-portable-${{ inputs.version || github.ref_name }}.zip
+
 jobs:
-  build:
-    name: Create Release
+  package:
     runs-on: windows-latest
-    env:
-      targetZip: qemu-w64-portable-${{ github.ref_name }}.zip
+    permissions: {}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: installer
-        shell: cmd
+      - name: Download QEMU installer
+        shell: pwsh
         run: |
-          curl https://qemu.weilnetz.de/w64/qemu-w64-setup-${{ github.ref_name }}.exe -L -O
-          
-      - name: innoextract 
-        shell: cmd
+          if ($env:VERSION -cnotmatch '\A[0-9]{8}\z') {
+            throw 'The installer version must be a date in YYYYMMDD format.'
+          }
+          [void][datetime]::ParseExact($env:VERSION, 'yyyyMMdd', [cultureinfo]::InvariantCulture)
+
+          $baseUrl = 'https://qemu.weilnetz.de/w64'
+          $installer = "qemu-w64-setup-$env:VERSION.exe"
+          $url = "$baseUrl/$installer"
+          $response = Invoke-WebRequest -Uri $url -Method Head -SkipHttpErrorCheck
+          if ($response.StatusCode -eq 404) {
+            $year = $env:VERSION.Substring(0, 4)
+            $url = "$baseUrl/$year/$installer"
+          }
+          curl.exe --fail --location --retry 3 --output "$env:RUNNER_TEMP/$installer" $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not download QEMU installer from $url"
+          }
+
+      - name: Install and archive QEMU
+        shell: pwsh
         run: |
-          qemu-w64-setup-${{ github.ref_name }}.exe /S /D=%CD%\installation &&^
-          cd installation &&^
-          del qemu-uninstall.exe
-          
-      - name: Archive Release
-        uses: thedoctor0/zip-release@master
+          $installer = Join-Path $env:RUNNER_TEMP "qemu-w64-setup-$env:VERSION.exe"
+          $installation = Join-Path $env:RUNNER_TEMP 'qemu-installation'
+          # NSIS requires /D to come last, with the path unquoted.
+          $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$installation" -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or -not (Test-Path "$installation/qemu-system-x86_64.exe" -PathType Leaf)) {
+            throw "QEMU installation failed (installer exit code: $($process.ExitCode))."
+          }
+
+          $uninstaller = Join-Path $installation 'qemu-uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Remove-Item -LiteralPath $uninstaller
+          }
+
+          $zip = Join-Path $env:RUNNER_TEMP $env:ZIP_NAME
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($installation, $zip)
+
+      - name: Store ZIP for publishing
+        uses: actions/upload-artifact@v4
         with:
-          type: 'zip'
-          directory: "installation"
-          filename: "${{ env.targetZip }}"
-          
-      - name: Release prebuilt
-        uses: ncipollo/release-action@v1
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ runner.temp }}/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packaged ZIP
+        uses: actions/download-artifact@v4
         with:
-          artifacts: "installation/${{ env.targetZip }}"
-          allowUpdates: true
-          token: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ env.ZIP_NAME }}
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          if draft=$(gh release view "$VERSION" --json isDraft --jq '.isDraft'); then
+            gh release upload "$VERSION" "$ZIP_NAME" --clobber
+            if [[ "$draft" == true ]]; then
+              gh release edit "$VERSION" --draft=false
+            fi
+          else
+            gh release create "$VERSION" "$ZIP_NAME" --title "$VERSION" --target "$RELEASE_COMMIT"
+          fi
